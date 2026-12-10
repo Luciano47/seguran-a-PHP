@@ -1,0 +1,263 @@
+<!DOCTYPE html>
+<html lang="pt-BR"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Analisador de Segurança PHP — Demo</title>
+<style>*{box-sizing:border-box}body{font-family:system-ui,sans-serif;margin:0;background:#f4f6f8;color:#222}header{background:#1a1a2e;color:#fff;padding:28px 20px}header h1{margin:0 0 6px;font-size:26px}header p{margin:0;opacity:.85}main{max-width:900px;margin:auto;padding:20px}.card{background:#fff;border-radius:12px;padding:20px;box-shadow:0 2px 8px rgba(0,0,0,.06);margin-bottom:20px}textarea{width:100%;min-height:260px;font-family:ui-monospace,Consolas,monospace;font-size:13px;padding:12px;border:1px solid #ccc;border-radius:8px}button{background:#1a1a2e;color:#fff;border:0;padding:12px 18px;border-radius:8px;font-size:15px;cursor:pointer;margin:12px 8px 0 0}button.alt{background:#e8eaf0;color:#1a1a2e}.pont{font-size:40px;font-weight:800}.achado{border-left:5px solid #ccc;padding:12px 14px;margin:12px 0;background:#fafafa}.achado pre{background:#1a1a2e;color:#e8e8e8;padding:10px;border-radius:6px;overflow-x:auto;font-size:12px}small,footer{color:#666}footer{text-align:center;padding:20px;font-size:13px}</style></head>
+<body><header><h1>🔒 Analisador de Segurança PHP</h1><p>Demo online: cole o código PHP e veja SQL Injection, XSS, RCE, LFI e mais — a análise roda no seu navegador, nada é enviado a servidor.</p></header>
+<main><div class="card"><label for="codigo"><strong>Código PHP</strong></label>
+<textarea id="codigo" placeholder="&lt;?php&#10;// cole seu código aqui..."></textarea>
+<div><button id="analisar">Analisar código</button><button class="alt" id="exVuln">Carregar exemplo vulnerável</button><button class="alt" id="exSeg">Carregar exemplo seguro</button></div>
+<p><small>Ou envie um arquivo: <input type="file" id="arquivo" accept=".php,.txt"></small></p></div>
+<div class="card" id="resultado" hidden></div></main>
+<footer>Segurança-PHP · análise heurística para revisão humana · <a href="https://github.com/Luciano47/seguran-a-PHP">código no GitHub</a></footer>
+<script>
+// === ANALYZER START ===
+const REGRAS = [
+ {
+  "id": "RCE-EVAL",
+  "severidade": "critica",
+  "taint": false,
+  "padrao": "/\\beval\\s*\\(/i",
+  "titulo": "Uso de eval()",
+  "descricao": "eval() executa uma string como código PHP. Se qualquer parte vier de entrada do usuário, é execução remota de código (RCE).",
+  "recomendacao": "Remova o eval(). Use estruturas de controle, closures ou um parser dedicado no lugar."
+ },
+ {
+  "id": "RCE-CREATE-FUNCTION",
+  "severidade": "critica",
+  "taint": false,
+  "padrao": "/\\bcreate_function\\s*\\(/i",
+  "titulo": "Uso de create_function() (removida no PHP 8)",
+  "descricao": "create_function() cria funções a partir de strings — equivalente ao eval() — e foi removida no PHP 8.0.",
+  "recomendacao": "Substitua por closures (funções anônimas)."
+ },
+ {
+  "id": "RCE-PREG-E",
+  "severidade": "critica",
+  "taint": false,
+  "padrao": "/\\bpreg_replace\\s*\\(\\s*[\\'\"][^\\'\"]*\\/[a-z]*e[a-z]*[\\'\"]/i",
+  "titulo": "preg_replace() com modificador /e",
+  "descricao": "O modificador /e faz o texto de substituição ser executado como código PHP — RCE clássico.",
+  "recomendacao": "Use preg_replace_callback() no lugar."
+ },
+ {
+  "id": "RCE-EXEC",
+  "severidade": "critica",
+  "taint": true,
+  "padrao": "/\\b(exec|shell_exec|system|passthru|popen|proc_open)\\s*\\(/i",
+  "titulo": "Execução de comando do sistema com entrada do usuário",
+  "descricao": "Comandos de shell que recebem dados do usuário permitem execução de comandos arbitrários no servidor.",
+  "recomendacao": "Evite comandos de shell. Se for inevitável, valide contra uma lista permitida (allowlist) e escape com escapeshellarg()."
+ },
+ {
+  "id": "RCE-EXEC-GERAL",
+  "severidade": "alta",
+  "taint": false,
+  "padrao": "/\\b(exec|shell_exec|system|passthru|popen|proc_open)\\s*\\(/i",
+  "titulo": "Execução de comando do sistema",
+  "descricao": "Funções de shell executam comandos no servidor. Mesmo sem entrada direta do usuário, revise se o argumento pode ser influenciado.",
+  "recomendacao": "Prefira funções nativas do PHP. Se precisar do shell, use escapeshellarg() em cada argumento."
+ },
+ {
+  "id": "SQLI-QUERY",
+  "severidade": "critica",
+  "taint": true,
+  "padrao": "/\\b(mysqli_query|mysql_query|pg_query|sqlite_query|odbc_exec)\\s*\\(/i",
+  "titulo": "Possível injeção de SQL",
+  "descricao": "Consulta SQL montada com dados vindos do usuário, sem prepared statements. Um atacante pode alterar a consulta.",
+  "recomendacao": "Use prepared statements (mysqli_prepare/PDO::prepare) com parâmetros vinculados (bind_param/bindValue)."
+ },
+ {
+  "id": "SQLI-PDO",
+  "severidade": "alta",
+  "taint": true,
+  "padrao": "/->\\s*(query|exec)\\s*\\(/i",
+  "titulo": "PDO::query()/exec() com entrada do usuário",
+  "descricao": "query() e exec() não aceitam parâmetros. Dados do usuário concatenados aqui permitem injeção de SQL.",
+  "recomendacao": "Use PDO::prepare() + execute() com placeholders."
+ },
+ {
+  "id": "XSS-ECHO",
+  "severidade": "alta",
+  "taint": true,
+  "padrao": "/\\b(echo|print)\\b/i",
+  "titulo": "Possível XSS refletido (saída sem escapar)",
+  "descricao": "Dados vindos do usuário são exibidos sem escapar. Um atacante pode injetar HTML/JavaScript na página.",
+  "recomendacao": "Escape a saída com htmlspecialchars($valor, ENT_QUOTES, 'UTF-8') antes de exibir."
+ },
+ {
+  "id": "LFI-INCLUDE",
+  "severidade": "critica",
+  "taint": true,
+  "padrao": "/\\b(include|require)(_once)?\\b/i",
+  "titulo": "Inclusão de arquivo com entrada do usuário (LFI/RFI)",
+  "descricao": "include/require com caminho vindo do usuário permite ler ou executar arquivos arbitrários do servidor.",
+  "recomendacao": "Nunca monte o caminho com entrada do usuário. Use um mapa fixo (allowlist) de arquivos permitidos."
+ },
+ {
+  "id": "UNSERIALIZE",
+  "severidade": "critica",
+  "taint": true,
+  "padrao": "/\\bunserialize\\s*\\(/i",
+  "titulo": "unserialize() com entrada do usuário",
+  "descricao": "Desserializar dados controlados pelo atacante permite injeção de objetos e, em alguns casos, RCE.",
+  "recomendacao": "Use json_decode() no lugar. Se precisar mesmo de unserialize(), passe ['allowed_classes' => false]."
+ },
+ {
+  "id": "SSRF-FILE",
+  "severidade": "alta",
+  "taint": true,
+  "padrao": "/\\bfile_get_contents\\s*\\(/i",
+  "titulo": "file_get_contents() com entrada do usuário (SSRF/LFI)",
+  "descricao": "Ler arquivos ou URLs a partir de dados do usuário pode expor arquivos internos ou fazer requisições a serviços internos.",
+  "recomendacao": "Valide o valor contra uma allowlist e bloqueie caminhos/URLs fora do esperado."
+ },
+ {
+  "id": "FILE-WRITE",
+  "severidade": "alta",
+  "taint": true,
+  "padrao": "/\\bfile_put_contents\\s*\\(/i",
+  "titulo": "Escrita de arquivo com entrada do usuário",
+  "descricao": "Escrever em arquivos com dados do usuário pode permitir sobrescrever arquivos do sistema ou gravar código malicioso.",
+  "recomendacao": "Valide e sanitize o caminho e o conteúdo; restrinja a escrita a um diretório próprio e sem execução."
+ },
+ {
+  "id": "EXTRACT",
+  "severidade": "alta",
+  "taint": true,
+  "padrao": "/\\bextract\\s*\\(/i",
+  "titulo": "extract() com entrada do usuário",
+  "descricao": "extract() cria variáveis a partir de dados do usuário e pode sobrescrever variáveis importantes do programa.",
+  "recomendacao": "Não use extract() com dados externos. Acesse os campos explicitamente."
+ },
+ {
+  "id": "PARSE-STR",
+  "severidade": "alta",
+  "taint": true,
+  "padrao": "/\\bparse_str\\s*\\(/i",
+  "titulo": "parse_str() com entrada do usuário",
+  "descricao": "parse_str() sem segundo argumento cria variáveis no escopo atual a partir da string — sobrescrita de variáveis.",
+  "recomendacao": "Passe sempre o segundo argumento (array de destino) e valide os campos."
+ },
+ {
+  "id": "HEADER-INJECTION",
+  "severidade": "media",
+  "taint": true,
+  "padrao": "/\\bheader\\s*\\(/i",
+  "titulo": "header() com entrada do usuário",
+  "descricao": "Cabeçalhos HTTP montados com dados do usuário podem permitir injeção de cabeçalho (CRLF) e redirecionamento aberto.",
+  "recomendacao": "Remova quebras de linha do valor e valide URLs de redirecionamento contra uma allowlist."
+ },
+ {
+  "id": "WEAK-HASH",
+  "severidade": "alta",
+  "taint": true,
+  "padrao": "/\\b(md5|sha1)\\s*\\(/i",
+  "titulo": "Hash fraco (md5/sha1) com dado do usuário",
+  "descricao": "md5 e sha1 são rápidos demais para senhas e sofrem ataques de dicionário e rainbow tables.",
+  "recomendacao": "Use password_hash() com PASSWORD_DEFAULT e verifique com password_verify()."
+ },
+ {
+  "id": "UPLOAD",
+  "severidade": "media",
+  "taint": false,
+  "padrao": "/\\bmove_uploaded_file\\s*\\(/i",
+  "titulo": "Upload de arquivo — validar tipo e extensão",
+  "descricao": "Arquivos enviados pelo usuário precisam de validação: sem ela, é possível enviar scripts executáveis.",
+  "recomendacao": "Valide extensão e MIME contra uma allowlist, renomeie o arquivo e guarde fora da raiz pública."
+ },
+ {
+  "id": "MYSQL-DEPRECATED",
+  "severidade": "media",
+  "taint": false,
+  "padrao": "/\\bmysql_(connect|query|fetch|select_db|escape_string|real_escape_string)\\s*\\(/i",
+  "titulo": "Funções mysql_* removidas (PHP 7+)",
+  "descricao": "A extensão mysql foi removida do PHP 7. O código nem roda em versões atuais — e não tem prepared statements.",
+  "recomendacao": "Migre para mysqli com prepared statements ou PDO."
+ },
+ {
+  "id": "WEAK-RANDOM",
+  "severidade": "media",
+  "taint": false,
+  "padrao": "/\\b(rand|mt_rand|srand)\\s*\\(/i",
+  "titulo": "Gerador aleatório fraco (rand/mt_rand)",
+  "descricao": "rand() e mt_rand() são previsíveis e não servem para tokens, senhas ou chaves.",
+  "recomendacao": "Use random_bytes() ou random_int() para qualquer valor de segurança."
+ },
+ {
+  "id": "DISPLAY-ERRORS",
+  "severidade": "baixa",
+  "taint": false,
+  "padrao": "/ini_set\\s*\\(\\s*[\\'\"]display_errors[\\'\"]\\s*,\\s*[\\'\"]?(1|true|on)[\\'\"]?\\s*\\)/i",
+  "titulo": "display_errors ativado em produção",
+  "descricao": "Exibir erros em produção vaza caminhos, nomes de tabelas e detalhes internos para qualquer visitante.",
+  "recomendacao": "Em produção, display_errors = Off e log_errors = On."
+ },
+ {
+  "id": "REQUEST-USO",
+  "severidade": "baixa",
+  "taint": false,
+  "padrao": "/\\$_(REQUEST)\\b/",
+  "titulo": "Uso de $_REQUEST",
+  "descricao": "$_REQUEST mistura GET, POST e COOKIE — a origem do dado fica ambígua e cookies podem sobrescrever valores esperados.",
+  "recomendacao": "Use $_GET ou $_POST explicitamente, conforme o caso."
+ },
+ {
+  "id": "BACKTICK-EXEC",
+  "severidade": "critica",
+  "taint": true,
+  "padrao": "/`[^`]*\\$/",
+  "titulo": "Execução de shell com backticks e variável",
+  "descricao": "Comandos entre backticks são executados no shell. Com variável de entrada do usuário, é RCE.",
+  "recomendacao": "Evite backticks para comandos; use funções nativas do PHP."
+ }
+];
+const SUPERGLOBAL = /\$_(GET|POST|REQUEST|COOKIE|FILES|SERVER)/;
+const PESO = {critica:4,alta:3,media:2,baixa:1};
+function analisarCodigo(codigo){
+  const linhas=codigo.split(/\r\n|\r|\n/);
+  const contaminadas=new Set();
+  for(const linha of linhas){
+    for(const m of linha.matchAll(/\$([a-zA-Z_\u0080-\u00ff][a-zA-Z0-9_\u0080-\u00ff]*)\s*=\s*[^;]*\$_(GET|POST|REQUEST|COOKIE|FILES|SERVER)/g)) contaminadas.add(m[1]);
+    for(const m of linha.matchAll(/\$([a-zA-Z_\u0080-\u00ff][a-zA-Z0-9_\u0080-\u00ff]*)\s*=\s*[^;]*\$([a-zA-Z_\u0080-\u00ff][a-zA-Z0-9_\u0080-\u00ff]*)/g)) if(contaminadas.has(m[2])) contaminadas.add(m[1]);
+    for(const m of linha.matchAll(/\$([a-zA-Z_\u0080-\u00ff][a-zA-Z0-9_\u0080-\u00ff]*)\s*=\s*[^;]*\bfilter_(input|var)\s*\(/g)) contaminadas.delete(m[1]);
+  }
+  const achados=[];
+  linhas.forEach((linha,idx)=>{
+    const t=linha.trim();
+    if(!t||t.startsWith('//')||t.startsWith('#')||t.startsWith('*')) return;
+    const semIndices=linha.replace(/\[[^\]]*\$[a-zA-Z_\u0080-\u00ff][a-zA-Z0-9_\u0080-\u00ff]*[^\]]*\]/g,'[]');
+    let temEntrada=SUPERGLOBAL.test(linha);
+    if(!temEntrada) for(const v of contaminadas){ if(new RegExp('\\$'+v.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')+'\\b').test(semIndices)){temEntrada=true;break;} }
+    for(const r of REGRAS){
+      const m=r.padrao.match(/^\/(.*)\/([a-z]*)$/s);
+      if(!new RegExp(m[1],m[2]).test(linha)) continue;
+      if(r.taint&&!temEntrada) continue;
+      if(r.id==='RCE-EXEC-GERAL'&&temEntrada) continue;
+      achados.push({linha:idx+1,codigo_linha:linha,id:r.id,severidade:r.severidade,titulo:r.titulo,descricao:r.descricao,recomendacao:r.recomendacao});
+    }
+  });
+  achados.sort((a,b)=>(PESO[b.severidade]-PESO[a.severidade])||(a.linha-b.linha));
+  const por={critica:0,alta:0,media:0,baixa:0}; achados.forEach(a=>por[a.severidade]++);
+  const pontuacao=Math.max(0,100-por.critica*25-por.alta*10-por.media*5-por.baixa*2);
+  const nivel=por.critica?'CRÍTICO':por.alta?'ALTO':por.media?'MÉDIO':por.baixa?'BAIXO':'SEGURO';
+  return {total:achados.length,por_severidade:por,pontuacao,nivel,achados};
+}
+// === ANALYZER END ===
+const EX_VULN="<?php\n// Exemplo VULNERÁVEL — o analisador deve encontrar vários problemas aqui.\n// NÃO use este código em produção. É só para testar o scanner.\n\n// 1. SQL Injection: consulta montada com $_GET\n$id = $_GET['id'];\n$resultado = mysqli_query($conexao, \"SELECT * FROM usuarios WHERE id = $id\");\n\n// 2. XSS refletido: exibe dado do usuário sem escapar\n$nome = $_POST['nome'];\necho \"Bem-vindo, \" . $nome;\n\n// 3. RCE com eval()\n$comando = $_GET['cmd'];\neval($comando);\n\n// 4. Execução de comando do sistema\n$arquivo = $_GET['arquivo'];\nsystem(\"ls \" . $arquivo);\n\n// 5. LFI: include com entrada do usuário\n$pagina = $_GET['pagina'];\ninclude($pagina . \".php\");\n\n// 6. Desserialização insegura\n$dados = unserialize($_COOKIE['dados']);\n\n// 7. Hash fraco para senha\n$senha = $_POST['senha'];\n$hash = md5($senha);\n\n// 8. Função mysql_* removida\n$busca = $_GET['q'];\nmysql_query(\"SELECT * FROM produtos WHERE nome LIKE '%$busca%'\");\n\n// 9. extract() com entrada do usuário\nextract($_POST);\n\n// 10. Gerador aleatório fraco para token\n$token = rand(1000, 9999);\n", EX_SEG="<?php\n// Exemplo SEGURO — o analisador deve passar limpo aqui.\n\n// 1. SQL com prepared statement (PDO)\n$id = filter_input(INPUT_GET, 'id', FILTER_VALIDATE_INT);\n$stmt = $pdo->prepare(\"SELECT * FROM usuarios WHERE id = :id\");\n$stmt->execute(['id' => $id]);\n\n// 2. XSS evitado: saída escapada\n$nome = filter_input(INPUT_POST, 'nome', FILTER_SANITIZE_SPECIAL_CHARS);\necho \"Bem-vindo, \" . htmlspecialchars($nome, ENT_QUOTES, 'UTF-8');\n\n// 3. Senha com hash seguro\n$senha = $_POST['senha'];\n$hash = password_hash($senha, PASSWORD_DEFAULT);\n\n// 4. Token aleatório seguro\n$token = bin2hex(random_bytes(16));\n\n// 5. Include com allowlist fixa\n$paginas = ['home' => 'home.php', 'contato' => 'contato.php'];\n$pagina = $_GET['pagina'] ?? 'home';\nif (isset($paginas[$pagina])) {\n    include($paginas[$pagina]);\n}\n";
+const cores={critica:'#c0392b',alta:'#e67e22',media:'#b7950b',baixa:'#3498db'};
+const esc=s=>s.replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+function mostrar(){
+  const codigo=document.getElementById('codigo').value;
+  const box=document.getElementById('resultado'); box.hidden=false;
+  if(!codigo.trim()){box.innerHTML='<p>Cole um código PHP ou carregue um exemplo.</p>';return;}
+  const r=analisarCodigo(codigo);
+  let h=`<h2>Relatório</h2><p><span class="pont">${r.pontuacao}/100</span> <strong>${r.nivel}</strong> — ${r.total} achado(s): ${r.por_severidade.critica} crítico(s), ${r.por_severidade.alta} alto(s), ${r.por_severidade.media} médio(s), ${r.por_severidade.baixa} baixo(s)</p>`;
+  if(!r.total) h+='<p style="color:#27ae60;font-weight:700">✅ Nenhum problema encontrado. Análise heurística — revise o código mesmo assim.</p>';
+  for(const a of r.achados) h+=`<div class="achado" style="border-left-color:${cores[a.severidade]}"><h3>[${a.severidade.toUpperCase()}] ${esc(a.titulo)} <code>${a.id}</code></h3><p><strong>Linha ${a.linha}:</strong></p><pre>${esc(a.codigo_linha.trim())}</pre><p>${esc(a.descricao)}</p><p><strong>Recomendação:</strong> ${esc(a.recomendacao)}</p></div>`;
+  box.innerHTML=h; box.scrollIntoView({behavior:'smooth'});
+}
+document.getElementById('analisar').onclick=mostrar;
+document.getElementById('exVuln').onclick=()=>{document.getElementById('codigo').value=EX_VULN;mostrar();};
+document.getElementById('exSeg').onclick=()=>{document.getElementById('codigo').value=EX_SEG;mostrar();};
+document.getElementById('arquivo').onchange=e=>{const f=e.target.files[0]; if(f) f.text().then(t=>{document.getElementById('codigo').value=t;mostrar();});};
+</script></body></html>
